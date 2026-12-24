@@ -14,6 +14,7 @@ import re
 import select
 import struct
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -84,11 +85,20 @@ def sane(bands, preamp):
 
 
 class Device:
-    def __init__(self):
+    def __init__(self, bunny_serial=None):
         for d in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
-            uevent = Path(d, "device/uevent").read_text()
-            if "HID_ID=0003:000031B2:" in uevent:
-                self.name = re.search(r"HID_NAME=(.*)", uevent).group(1)
+            try:
+                uevent = dict(line.split("=", 1) for line in Path(d, "device/uevent").read_text().splitlines()
+                              if "=" in line)
+            except FileNotFoundError:
+                continue  # unplugged while scanning
+            hid_id = uevent.get("HID_ID", "")
+            if hid_id.startswith("0003:000031B2:"):
+                self.name = uevent.get("HID_NAME", "")
+                self.serial = uevent.get("HID_UNIQ", "")
+                self.bunny = hid_id == "0003:000031B2:00001112" and self.name.endswith("TANCHJIM BUNNY DSP")
+                if bunny_serial is not None and (not self.bunny or self.serial != bunny_serial):
+                    continue
                 # HID_NAME is "<manufacturer> <product>"; endswith keeps SPACE from matching SPACE PRO
                 self.readonly = None if self.name.endswith(VERIFIED) else \
                     f"{self.name} is not a confirmed model, so the app only reads from it"
@@ -97,6 +107,11 @@ class Device:
                 self.fd = os.open(self.path, os.O_RDWR | os.O_NONBLOCK)
                 return
         raise OSError("TANCHJIM DSP not plugged in")
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
 
     def send(self, reg, cmd, data=b""):
         os.write(self.fd, packet(reg, cmd, data))
@@ -108,9 +123,12 @@ class Device:
         except BlockingIOError:
             pass
         self.send(reg, cmd, data)
-        while select.select([self.fd], [], [], 1.0)[0]:
+        deadline = time.monotonic() + 1
+        while (remaining := deadline - time.monotonic()) > 0 and select.select([self.fd], [], [], remaining)[0]:
             r = os.read(self.fd, 64)
-            if r[0] == REPORT and r[1] == reg and r[5] == cmd:
+            if not r:
+                raise OSError("TANCHJIM DSP disconnected")
+            if len(r) >= 11 and r[0] == REPORT and r[1] == reg and r[5] == cmd:
                 return r[1:]
         raise TimeoutError(f"device did not answer (reg 0x{reg:02x})")
 
@@ -140,7 +158,7 @@ class Device:
             self.send(BAND_REG + 2 * i + 1, WRITE, struct.pack("<HB", round(q * 1000), TYPE_CODE[t]))
         self.send(PREAMP_REG, WRITE, struct.pack("b", preamp))
         got = self.read()
-        if got != (bands, preamp):
+        if got != (bands, preamp) or not self.enabled():
             raise Unsafe(f"Device read back different values, so nothing was saved to its memory.\n"
                          f"The dongle goes silent with unsaved changes: unplug and replug it to restore the saved EQ.\n"
                          f"Sent: {bands} preamp {preamp}\nGot: {got[0]} preamp {got[1]}")
@@ -148,7 +166,7 @@ class Device:
 
     def save(self):
         self.send(0, COMMIT)  # saves to the dongle's flash; callers only get here after a matching read-back
-        os.close(self.fd)  # the dongle re-enumerates after saving, so this handle is dead
+        self.close()  # the dongle re-enumerates after saving, so this handle is dead
 
     def mic(self):
         return struct.unpack("b", self.ask(MIC_REG, READ)[6:7])[0] // 2  # stored as dB x 2, app shows whole dB
@@ -355,13 +373,28 @@ def write_json(path, data):
 # --- UI ---
 from urllib.parse import urlencode  # noqa: E402
 
-from PySide6.QtCore import QPointF, Qt, QTimer, QUrl  # noqa: E402
+from PySide6.QtCore import QIODevice, QLockFile, QPointF, QSaveFile, Qt, QTimer, QUrl  # noqa: E402
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPolygonF  # noqa: E402
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest  # noqa: E402
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QDoubleSpinBox, QGridLayout,  # noqa: E402
                                QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
                                QMainWindow, QMessageBox, QPushButton, QSpinBox, QSplitter, QTabWidget, QVBoxLayout,
                                QWidget)
+from preview.pipewire import PipeWirePreview, bunny_sink, controls, graph_snapshot  # noqa: E402
+
+PREVIEW_BACKUP = SETTINGS.with_name("preview-restore.json")
+
+
+def flat_baseline(bands, preamp):
+    return preamp == 0 and all(t != "LOW_PASS" and g == 0 for t, _, g, _ in bands)
+
+
+def store_preview_backup(path, serial, bands, preamp):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    backup = QSaveFile(str(path))
+    data = json.dumps({"serial": serial, "bands": bands, "preamp": preamp}, indent=2).encode()
+    if not backup.open(QIODevice.WriteOnly) or backup.write(data) != len(data) or not backup.commit():
+        raise OSError(f"Could not save the hardware EQ backup at {path}")
 
 FMIN, FMAX = 20, 20000
 COLORS = ["#e8585a", "#f0a030", "#4cb860", "#3c9be8", "#b070e0"]
@@ -482,6 +515,20 @@ class Window(QMainWindow):
         self.setWindowTitle("Halo EQ")
         self.dev, self.last, self.backed_up = None, None, False  # last = what the device holds, to skip no-op writes
         self.abbr, self.devname = "BUNNY", "TANCHJIM BUNNY DSP"
+        self.preview = PipeWirePreview(self)
+        self.preview.ready.connect(self.preview_ready)
+        self.preview.failed.connect(self.preview_failed)
+        self.preview.routing.connect(self.preview_routing)
+        self.preview_update = QTimer(self, interval=25, singleShot=True)
+        self.preview_update.timeout.connect(self.update_preview)
+        self.dsp_check = QTimer(self, interval=500)
+        self.dsp_check.timeout.connect(self.verify_restart)
+        self.preview_lock = QLockFile(str(PREVIEW_BACKUP.with_suffix(".lock")))
+        self.pending_dsp = None
+        self.closing = False
+        self.direct_playback = False
+        self.preview_serial = None
+        self.miclast = None
         self.net = QNetworkAccessManager(self)
         self.page, self.sort, self.search = 1, 1, ""
 
@@ -493,8 +540,9 @@ class Window(QMainWindow):
         self.favs = QListWidget()
         for lst in (self.official, self.community, self.mine, self.games, self.favs):
             lst.setWordWrap(True)
-            lst.currentItemChanged.connect(lambda it, _: it and self.load(it.data(Qt.UserRole)))
-            lst.itemDoubleClicked.connect(lambda it: (self.load(it.data(Qt.UserRole)), self.apply()))
+            lst.currentItemChanged.connect(lambda it, _: it and self.select_preset(it))
+            lst.itemClicked.connect(lambda _: self.compare.setChecked(False))
+            lst.itemDoubleClicked.connect(self.double_click_preset)
         comm = QWidget()
         cl = QVBoxLayout(comm)
         top = QHBoxLayout()
@@ -531,7 +579,7 @@ class Window(QMainWindow):
         auto = QWidget()
         al = QVBoxLayout(auto)
         hint = QLabel("Pick your IEM and the sound you want. TANCHJIM's server works out 5 EQ bands "
-                      "that bend your IEM toward the yellow target. Check the solid curve, then Apply.")
+                      "that bend your IEM toward the yellow target. Audition it with Live Preview.")
         hint.setWordWrap(True)
         self.iembox, self.targetbox = QComboBox(), QComboBox()
         for box in (self.iembox, self.targetbox):
@@ -577,7 +625,7 @@ class Window(QMainWindow):
                     t.addItem(label, key)
             f = QDoubleSpinBox(decimals=0, minimum=20, maximum=20000)
             g = QDoubleSpinBox(decimals=1, minimum=-12, maximum=12, singleStep=0.5)
-            q = QDoubleSpinBox(decimals=2, minimum=0.1, maximum=10, singleStep=0.05)
+            q = QDoubleSpinBox(decimals=3, minimum=0.1, maximum=10, singleStep=0.05)
             for w in (t, f, g, q):
                 (w.currentIndexChanged if w is t else w.valueChanged).connect(self.edited)
             for c, w in enumerate((dot, t, f, g, q)):
@@ -596,10 +644,25 @@ class Window(QMainWindow):
         grid.addWidget(self.micbtn, BANDS + 2, 4)
         rl.addLayout(grid)
 
+        preview_row = QHBoxLayout()
+        self.preview_toggle = QCheckBox("Live Preview", toolTip="Audition EQ in PipeWire on the Bunny DSP only")
+        self.preview_toggle.toggled.connect(self.toggle_preview)
+        self.compare = QPushButton("A/B: Stock", checkable=True, enabled=False,
+                                   toolTip="Compare the preview with the flat DSP baseline")
+        self.compare.toggled.connect(self.update_preview)
+        self.restore_btn = QPushButton("Restore DSP backup", visible=PREVIEW_BACKUP.exists())
+        self.restore_btn.clicked.connect(self.restore_baseline)
+        self.preview_status = QLabel("Software preview off")
+        self.preview_status.setWordWrap(True)
+        for widget in (self.preview_toggle, self.compare, self.restore_btn, self.preview_status):
+            preview_row.addWidget(widget)
+        preview_row.setStretch(3, 1)
+        rl.addLayout(preview_row)
+
         buttons = QHBoxLayout()
         for label, fn, tip in [
                 ("Load from dongle", self.read_device, "Show the EQ saved on the dongle (your edits are thrown away)"),
-                ("Apply to dongle", self.apply, "Save this EQ on the dongle. It beeps and reconnects; that is normal."),
+                ("Save to DSP", self.apply, "Permanently save this EQ. Playback pauses during the USB restart."),
                 ("Save as mine", self.save_mine, "Keep this EQ in the Mine tab"),
                 ("Copy share code", self.copy_code, "Copy this EQ as text in the TANCHJIM app's format"),
                 ("Paste share code", self.paste_code, "Load an EQ from a share code or Equalizer APO text")]:
@@ -607,6 +670,7 @@ class Window(QMainWindow):
             b.clicked.connect(fn)
             buttons.addWidget(b)
         self.applybtn = buttons.itemAt(1).widget()
+        self.readbtn = buttons.itemAt(0).widget()
         self.applybtn.setStyleSheet("font-weight: bold")
         rl.addLayout(buttons)
 
@@ -614,7 +678,7 @@ class Window(QMainWindow):
         ll = QVBoxLayout(left)
         ll.setContentsMargins(0, 0, 0, 0)
         ll.addWidget(self.tabs)
-        tip = QLabel("Click a preset to try it in the editor. Double-click to put it on the dongle.")
+        tip = QLabel("Single-click to audition with Live Preview on. Double-click to save to the DSP.")
         tip.setWordWrap(True)
         ll.addWidget(tip)
         self.settings = read_json(SETTINGS, {})
@@ -635,6 +699,7 @@ class Window(QMainWindow):
         self.load_mine()
         self.fill(self.favs, read_json(FAVS), raw=True)
         self.connect_device(quiet=True)
+        self.preview_widgets()
         self.fetch_presets()
         self.fetch_games(self.platform.currentText())
         if CURVE_LIST.exists():
@@ -645,9 +710,12 @@ class Window(QMainWindow):
     # editor
     def edited(self):
         dirty = self.last is not None and clamp(self.bands(), self.preamp.value()) != self.last
-        self.setWindowTitle("Halo EQ — unsaved changes" if dirty else "Halo EQ")
-        self.applybtn.setText("Apply to dongle ●" if dirty else "Apply to dongle")
+        self.setWindowTitle("Halo EQ — unsaved DSP changes" if dirty else "Halo EQ")
+        self.applybtn.setText("Save to DSP ●" if dirty else "Save to DSP")
         self.graph.update()
+        if self.preview.node is not None:
+            if not self.preview_update.isActive():
+                self.preview_update.start()
 
     def bands(self):
         return [[t.currentData(), f.value(), g.value(), q.value()] for t, f, g, q in self.rows]
@@ -758,7 +826,7 @@ class Window(QMainWindow):
                 "treble_gain_k": 0.2}  # AutoEq's treble correction strength (server default 1.0 overshoots)
         self.post("autoEq", body, lambda d: (
             self.load(from_autoeq(d, f"AutoEQ: {iem['nickname']} → {target['nickname']}")),
-            self.statusBar().showMessage("AutoEQ ready — check the solid curve, then Apply", 5000)))
+            self.statusBar().showMessage("AutoEQ ready — turn on Live Preview to audition it", 5000)))
 
     def fetch_community(self, page=1, sort=None, search=None):
         self.page = page
@@ -917,7 +985,254 @@ class Window(QMainWindow):
             Path(path).write_text(to_apo(*clamp(self.bands(), self.preamp.value())))
             self.statusBar().showMessage(f"Exported {path}", 4000)
 
+    # Live Preview
+    def select_preset(self, item):
+        self.load(item.data(Qt.UserRole))
+        self.compare.setChecked(False)
+
+    def double_click_preset(self, item):
+        self.select_preset(item)
+        self.apply()
+
+    def lock_preview(self):
+        PREVIEW_BACKUP.parent.mkdir(parents=True, exist_ok=True)
+        if not self.preview_lock.isLocked() and not self.preview_lock.tryLock(0):
+            raise RuntimeError("Another Halo EQ window is managing the preview or DSP.")
+
+    def preview_widgets(self):
+        busy = self.pending_dsp is not None
+        previewing = self.preview_toggle.isChecked()
+        self.preview_toggle.setEnabled(not busy and (previewing or not PREVIEW_BACKUP.exists()))
+        self.compare.setEnabled(self.preview.node is not None and not busy)
+        self.restore_btn.setVisible(PREVIEW_BACKUP.exists() and not previewing)
+        self.restore_btn.setEnabled(not busy)
+        self.applybtn.setEnabled(not busy and (not previewing or self.preview.node is not None))
+        self.readbtn.setEnabled(not busy)
+        mic_available = self.dev is not None and self.miclast is not None and not self.dev.readonly
+        mic_enabled = mic_available and not (busy or previewing or PREVIEW_BACKUP.exists())
+        self.micbtn.setEnabled(mic_enabled)
+        self.micgain.setEnabled(mic_enabled)
+
+    def preview_off(self):
+        self.preview_update.stop()
+        self.preview.stop()
+        self.preview_serial = None
+        self.preview_toggle.blockSignals(True)
+        self.preview_toggle.setChecked(False)
+        self.preview_toggle.blockSignals(False)
+        self.compare.setChecked(False)
+        self.preview_status.setText("Software preview off")
+        self.preview_widgets()
+
+    def preview_failed(self, message, restore=True):
+        self.disconnect_device()
+        self.preview_off()
+        self.statusBar().showMessage(message)
+        if restore and PREVIEW_BACKUP.exists():
+            self.restore_baseline(automatic=True)
+        else:
+            self.preview_lock.unlock()
+
+    def toggle_preview(self, on):
+        if not on:
+            self.preview_off()
+            self.restore_baseline(automatic=True)
+            return
+        try:
+            self.lock_preview()
+            self.preview_widgets()
+            self.preview.check_dependencies()
+            if PREVIEW_BACKUP.exists():
+                raise RuntimeError("Restore the previous DSP backup before starting a new preview.")
+            dev = self.connect_device(quiet=True, keep_editor=True)
+            if dev is None or not dev.bunny or not dev.serial:
+                raise RuntimeError("Connect the original TANCHJIM BUNNY DSP (31b2:1112).")
+            if dev.readonly:
+                raise Unsafe(dev.readonly)
+            bunny_sink(graph_snapshot(), dev.serial)
+            bands, preamp = dev.read()
+            if not sane(bands, preamp):
+                raise Unsafe("The Bunny returned unexpected EQ values.")
+            if dev.enabled() and not flat_baseline(bands, preamp):
+                choice = QMessageBox.question(
+                    self, "Prepare the Bunny for Live Preview",
+                    "Save a flat hardware EQ and back up the current EQ first? "
+                    "The Bunny will restart now and again when its previous EQ is restored. "
+                    "Preset changes during the preview use software only.",
+                    QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+                if choice != QMessageBox.Yes:
+                    self.preview_off()
+                    self.preview_lock.unlock()
+                    return
+                # Confirm the device and baseline again after the modal dialog.
+                if dev.read() != (bands, preamp) or not dev.enabled():
+                    raise Unsafe("The hardware EQ changed. Start Live Preview again.")
+                store_preview_backup(PREVIEW_BACKUP, dev.serial, bands, preamp)
+                self.commit_preview_dsp(dev, (FLAT, 0), "start")
+            else:
+                self.start_preview(dev.serial)
+        except (OSError, RuntimeError, Unsafe) as error:
+            self.preview_failed(str(error), restore=False)
+
+    def start_preview(self, serial):
+        sink = bunny_sink(graph_snapshot(), serial)
+        self.direct_playback = False
+        self.preview_serial = serial
+        self.preview_status.setText("Connecting software preview to Bunny DSP…")
+        self.preview.start(sink, self.preview_controls())
+        self.preview_widgets()
+
+    def preview_controls(self):
+        if self.compare.isChecked():
+            return controls(FLAT, 0)
+        bands, preamp = clamp(self.bands(), self.preamp.value())
+        peak = max(0.0, max(response_grid(bands)))
+        # The LV2 limiter catches inter-band peaks and rates outside the plot's 48 kHz grid.
+        effective = min(preamp, -peak - 0.5) if peak > 0 else preamp
+        return controls(bands, effective)
+
+    def update_preview(self):
+        if self.preview.temp is not None:
+            self.preview.set_controls(self.preview_controls())
+            self.preview_routing(self.direct_playback)
+
+    def preview_ready(self):
+        self.preview_widgets()
+        self.update_preview()
+
+    def preview_routing(self, direct):
+        self.direct_playback = direct
+        if self.compare.isChecked():
+            status = "A · Stock (flat DSP)"
+        else:
+            attenuation = self.preamp.value() - self.preview_controls()["preamp"]
+            status = "B · Software EQ"
+            if attenuation > 0.05:
+                status += f" · {attenuation:.1f} dB extra headroom"
+        if direct:
+            status += " · An app is still routed directly to the Bunny"
+        self.compare.setText("A/B: Preview" if self.compare.isChecked() else "A/B: Stock")
+        self.preview_status.setText(status)
+
+    def preview_backup(self):
+        data = read_json(PREVIEW_BACKUP, {})
+        if (not isinstance(data, dict) or not isinstance(data.get("serial"), str)
+                or not data["serial"] or not isinstance(data.get("bands"), list)
+                or len(data["bands"]) != BANDS):
+            raise Unsafe(f"Could not read the DSP backup at {PREVIEW_BACKUP}.")
+        target = data["bands"], data.get("preamp")
+        try:
+            valid = sane(*target)
+        except (IndexError, TypeError, ValueError):
+            valid = False
+        if not valid:
+            raise Unsafe(f"The DSP backup contains invalid values. See {PREVIEW_BACKUP}.")
+        return data["serial"], target
+
+    def restore_baseline(self, automatic=False):
+        if not PREVIEW_BACKUP.exists():
+            self.preview_lock.unlock()
+            return
+        try:
+            self.lock_preview()
+            serial, target = self.preview_backup()
+            with_device = Device(bunny_serial=serial)
+            try:
+                current = with_device.read()
+                if current == target and with_device.enabled():
+                    PREVIEW_BACKUP.unlink()
+                elif current == (FLAT, 0) and with_device.enabled():
+                    self.commit_preview_dsp(with_device, target, "restore")
+                    return
+                else:
+                    raise Unsafe("The Bunny EQ changed outside the preview. The original backup is still saved.")
+            finally:
+                with_device.close()
+        except (OSError, RuntimeError, Unsafe) as error:
+            message = f"Restore pending: {error}"
+            self.statusBar().showMessage(message)
+            if not automatic:
+                QMessageBox.warning(self, "DSP backup", message)
+        self.preview_lock.unlock()
+        self.preview_widgets()
+
+    def commit_preview_dsp(self, dev, target, action):
+        serial = dev.serial
+        try:
+            dev.write(*target)  # verifies every band and the preamp before committing
+        finally:
+            self.disconnect_device()
+        self.last = None
+        self.pending_dsp = (serial, target, action, time.monotonic() + 8)
+        self.dsp_check.start(1000)
+        self.preview_widgets()
+        self.statusBar().showMessage("DSP saved. Waiting for the Bunny to reconnect and verify…")
+
+    def verify_restart(self):
+        serial, target, action, deadline = self.pending_dsp
+        elapsed = time.monotonic() >= deadline
+        try:
+            dev = Device(bunny_serial=serial)
+            try:
+                if not dev.enabled() or dev.read() != target:
+                    raise Unsafe("The restarted DSP did not return the expected EQ.")
+                if action == "start":
+                    bunny_sink(graph_snapshot(), serial)
+            finally:
+                dev.close()
+        except (OSError, RuntimeError, Unsafe) as error:
+            if not elapsed:
+                return
+            self.finish_restart()
+            self.preview_failed(f"DSP verification pending: {error}", restore=False)
+        else:
+            self.finish_restart()
+            self.last = target
+            if action == "start" and not self.closing:
+                try:
+                    self.start_preview(serial)
+                except (OSError, RuntimeError) as error:
+                    self.preview_failed(str(error))
+            elif action == "start":
+                self.preview_off()
+                self.restore_baseline(automatic=True)
+            else:
+                try:
+                    PREVIEW_BACKUP.unlink(missing_ok=True)
+                except OSError as error:
+                    QMessageBox.warning(self, "DSP backup", f"DSP verified, but the backup could not be cleared. {error}")
+                self.preview_lock.unlock()
+                self.statusBar().showMessage("DSP EQ verified after reconnect.")
+                self.connect_device(quiet=True, keep_editor=True)
+            self.edited()
+            self.preview_widgets()
+        if self.closing and self.pending_dsp is None:
+            self.close()
+
+    def finish_restart(self):
+        self.dsp_check.stop()
+        self.pending_dsp = None
+
+    def closeEvent(self, event):
+        self.closing = True
+        if self.pending_dsp is None:
+            was_previewing = self.preview_toggle.isChecked()
+            self.preview_off()
+            if was_previewing:
+                self.restore_baseline(automatic=True)
+        if self.pending_dsp is not None:
+            event.ignore()
+        else:
+            self.preview_lock.unlock()
+            self.disconnect_device()
+            super().closeEvent(event)
+
     # device
+    def disconnect_device(self):
+        if self.dev is not None:
+            self.dev.close()
+        self.dev = None
+
     def connect_device(self, quiet=False, keep_editor=False):
         if self.dev:
             return self.dev
@@ -940,8 +1255,7 @@ class Window(QMainWindow):
                 self.micgain.setValue(self.miclast)
             except TimeoutError:  # model without a mic register
                 self.miclast = None
-            self.micgain.setEnabled(self.miclast is not None)
-            self.micbtn.setEnabled(self.miclast is not None)
+            self.preview_widgets()
             self.statusBar().showMessage(f"Connected: {self.dev.name} ({self.dev.path}){mode}")
             self.edited()
             if self.dev.abbr and (self.abbr, self.devname) != (self.dev.abbr, self.dev.name):
@@ -949,25 +1263,27 @@ class Window(QMainWindow):
                 if not quiet:  # startup fetches right after this anyway
                     self.fetch_presets()
         except PermissionError:
-            self.dev = None
+            self.disconnect_device()
             self.statusBar().showMessage("No permission on /dev/hidraw — install 70-ktmicro-dsp.rules (see README)")
         except (OSError, TimeoutError) as e:
-            self.dev = None
+            self.disconnect_device()
             self.statusBar().showMessage(f"Device: {e}")
         if not self.dev and not quiet:
             QMessageBox.warning(self, "Halo EQ", self.statusBar().currentMessage())
         return self.dev
 
     def on_device(self, fn):
-        if not self.connect_device():
+        if not self.connect_device(keep_editor=True):
             return
         try:
             fn(self.dev)
         except Unsafe as e:
             QMessageBox.warning(self, "Halo EQ — blocked for safety", str(e))
         except (OSError, TimeoutError) as e:
-            self.dev = None  # unplugged or wedged; reopen on next action
+            self.disconnect_device()  # unplugged or wedged; reopen on next action
             QMessageBox.warning(self, "Halo EQ", f"Device error: {e}")
+        except RuntimeError as e:
+            QMessageBox.warning(self, "Halo EQ", str(e))
 
     def read_device(self):
         def go(d):
@@ -976,17 +1292,55 @@ class Window(QMainWindow):
         self.on_device(go)
 
     def apply(self):
+        if self.pending_dsp is not None or (self.preview_toggle.isChecked() and self.preview.node is None):
+            return
         target = clamp(self.bands(), self.preamp.value())
 
         def go(d):
-            if target == self.last:  # spare the flash a pointless write
-                return self.statusBar().showMessage("Device already has this EQ, nothing written", 4000)
-            d.write(*target)
-            self.last = target
-            self.saved("Applied, verified by read-back, saved")
+            self.lock_preview()
+            try:
+                if d.readonly:
+                    raise Unsafe(d.readonly)
+                preview_serial = self.preview_serial
+                if preview_serial is not None and (not d.bunny or d.serial != preview_serial):
+                    raise Unsafe("Reconnect the previewed Bunny before saving its EQ.")
+                has_backup = PREVIEW_BACKUP.exists()
+                if has_backup:
+                    serial, _ = self.preview_backup()
+                    if not d.bunny or d.serial != serial or not self.preview_toggle.isChecked():
+                        raise Unsafe("Restore the pending DSP backup before saving a new preset.")
+                already_saved = d.read() == target and d.enabled()
+                if already_saved and not has_backup:
+                    self.preview_off()
+                    return self.statusBar().showMessage("The DSP already has this EQ.", 4000)
+                message = ("Keep the flat EQ on the Bunny and end this preview?" if already_saved else
+                           "Permanently save this EQ to the device? It will beep and briefly interrupt playback.")
+                if QMessageBox.question(self, "Save to DSP", message,
+                                        QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Yes:
+                    return
+                if self.dev is not d or self.pending_dsp is not None or self.preview_serial != preview_serial:
+                    raise Unsafe("The device or preview changed while the save dialog was open.")
+                if already_saved and (d.read() != target or not d.enabled()):
+                    raise Unsafe("The hardware EQ changed while the save dialog was open.")
+                self.preview_off()
+                if already_saved:
+                    PREVIEW_BACKUP.unlink(missing_ok=True)
+                    self.preview_widgets()
+                    self.statusBar().showMessage("Flat EQ kept on the DSP.", 4000)
+                elif d.bunny and d.serial:
+                    self.commit_preview_dsp(d, target, "save")
+                else:
+                    d.write(*target)
+                    self.last = target
+                    self.saved("Applied, verified by read-back, saved")
+            finally:
+                if self.pending_dsp is None and not self.preview_toggle.isChecked():
+                    self.preview_lock.unlock()
         self.on_device(go)
 
     def set_mic(self):
+        if self.pending_dsp is not None or self.preview_toggle.isChecked() or PREVIEW_BACKUP.exists():
+            return
         db = self.micgain.value()
 
         def go(d):
@@ -998,7 +1352,7 @@ class Window(QMainWindow):
         self.on_device(go)
 
     def saved(self, msg):
-        self.dev = None
+        self.disconnect_device()
         self.edited()
         QTimer.singleShot(2500, lambda: self.connect_device(quiet=True, keep_editor=True))
         self.statusBar().showMessage(msg + " — dongle is restarting…")

@@ -16,6 +16,7 @@ No account needed.
 - **Community presets:** thousands of user tunings from TANCHJIM's EQ forum. Sort them by newest, most downloaded or most liked, and search them.
 - **Game presets:** tuned for Valorant, CS2, PUBG, Fortnite, Zelda and more, for Phone, PC or Switch.
 - **AutoEQ:** pick your IEM and a target sound (Harman, ISO DF, TANCHJIM …), and TANCHJIM's server computes the EQ for you.
+- **Live Preview:** audition presets and edits on the Bunny DSP while audio plays, with a stock A/B control.
 - **Editor:** a 5-band parametric EQ (peaking, low and high shelf, and low-pass on band 5). Drag a dot on the graph to change frequency and gain, and scroll on it to change Q.
 - **What you hear:** like the TANCHJIM app, the graph shows your IEM's measured response with the EQ on top, over a dashed line of the stock IEM. A dotted line shows what is saved on the dongle, so you can compare before you apply. Pick your IEM in the AutoEQ tab.
 - **Mic gain:** −15 to +15 dB.
@@ -62,9 +63,10 @@ sudo cp 70-ktmicro-dsp.rules /etc/udev/rules.d/
 sudo udevadm control --reload && sudo udevadm trigger
 ```
 
-**3. Run it:**
+**3. Build the optional Live Preview filter and run the app.** On Arch, the build uses `gcc`, `make` and `lv2`. Live Preview needs PipeWire with the filter-chain LV2 host and WirePlumber 0.5 with smart filter routing.
 
 ```sh
+make preview
 "$PY" halo_eq.py
 ```
 
@@ -79,10 +81,16 @@ printf '[Desktop Entry]\nType=Application\nName=Halo EQ\nExec=%s\nIcon=%s\nCateg
 
 ## Using it
 
-- **Click** a preset to load it into the editor. **Double-click** to put it on the dongle.
-- **Apply to dongle** saves the EQ on the dongle itself, so it works on any device you plug it into: phone, PC, console.
-- The dongle **beeps and reconnects** for a second after every save. That is normal.
-- **Apply to dongle ●** means the editor differs from what is on the dongle.
+- Turn on **Live Preview** once, then **single-click** presets to hear them as your track plays. Editor changes are also auditioned. Live Preview is scoped to the original Bunny DSP (`31b2:1112`) in its **Analog Stereo** profile.
+- **A/B: Stock** compares the flat Bunny baseline with the editor's EQ. The preview estimates extra headroom for boosted bands and limits peaks. The status shows additional software attenuation when used.
+- **Double-click** a preset or choose **Save to DSP** to open the save confirmation. A confirmed save stops software preview and permanently stores the EQ after hardware read-back. The dongle beeps and reconnects when it saves, so playback briefly pauses.
+- **Save to DSP ●** means the editor differs from the hardware EQ.
+
+### Preview sessions
+
+The preview needs a flat or bypassed hardware EQ. If a non-flat EQ is active, the app asks before saving a flat baseline. Turning preview off or closing the window restores the previous EQ and can cause another brief USB restart. Starting or stopping software preview can also briefly relink an existing playback stream. Preset and A/B changes use the existing graph.
+
+If the Bunny disconnects, the app removes its preview filter. Reconnect the same Bunny and use **Restore DSP backup** if a restoration is pending. The backup stays at `~/.config/halo-eq/preview-restore.json` until the app verifies a restore or a permanent save. If the EQ has since been changed elsewhere, the app keeps that backup for manual recovery.
 
 ## Safety
 
@@ -103,8 +111,8 @@ No. Browsing presets, games and AutoEQ works without logging in. Uploading and l
 **What goes over the network?**
 Only requests to TANCHJIM's preset server, the AutoEQ curve files, and, if translation is on, preset names sent to Google Translate. Nothing about you or your device is sent. The dongle features work offline.
 
-**Is there live preview while I drag?**
-No. These dongles go silent if EQ values change without being saved, so Halo EQ saves once, when you press Apply.
+**Why does Live Preview use PipeWire?**
+WirePlumber inserts a temporary smart filter only when a stream targets the Bunny. The PipeWire filter chain runs a small LV2 biquad plugin with 30 ms preset crossfades and a stereo peak limiter. Each edit updates controls on the same node, with no extra lookahead buffer. EasyEffects offers live controls in recent releases, but its output pipeline would add another app and separately managed routing to this setup. Playback that bypasses PipeWire cannot be previewed.
 
 **Why does AutoEQ not boost the treble much?**
 Measurements above about 10 kHz depend on the measuring rig and fit, not on your ear. Correcting them sounds harsh, so Halo EQ only lets AutoEQ correct 20 Hz – 10 kHz, gently.
@@ -125,7 +133,7 @@ Measurements above about 10 kHz depend on the measuring rig and fit, not on your
   - Register `0x66` is preamp (int8 dB) and `0x65` is mic gain (int8, dB ×2).
   - Halo EQ talks to `/dev/hidraw*` directly, with no extra libraries.
 - **Presets and AutoEQ:** TANCHJIM's public app API at `angelapi.tanchjim.com/api/v1/eqManage/`.
-- `./halo_eq.py --selftest` runs the built-in checks.
+- `./halo_eq.py --selftest` runs the upstream checks. `make test` also builds and tests the preview DSP and UI. Run `PYTHONPATH=. /usr/bin/python tests/pipewire_integration.py` to measure playback through an isolated PipeWire graph.
 
 ## Credits
 
