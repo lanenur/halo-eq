@@ -1,141 +1,101 @@
-<p align="center"><img src="icon.svg" width="96" alt=""></p>
+<p align="center"><img src="icon.svg" width="96" alt="Halo EQ"></p>
 
 <h1 align="center">Halo EQ</h1>
 
-<p align="center">
-The TANCHJIM EQ app, for Linux.<br>
-Tune your TANCHJIM DSP dongle with official, community and game presets, AutoEQ, and your own curves.<br>
-No account needed.
-</p>
+<p align="center">Linux desktop PEQ app for TANCHJIM USB DSP dongles. No account required.</p>
 
-![Community presets and the EQ editor](docs/main.png)
+![Main window](docs/main.png)
 
-## Features
+## What it does
 
-- **Official presets:** TANCHJIM's own tunings for your model.
-- **Community presets:** thousands of user tunings from TANCHJIM's EQ forum. Sort them by newest, most downloaded or most liked, and search them.
-- **Game presets:** tuned for Valorant, CS2, PUBG, Fortnite, Zelda and more, for Phone, PC or Switch.
-- **AutoEQ:** pick your IEM and a target sound (Harman, ISO DF, TANCHJIM …), and TANCHJIM's server computes the EQ for you.
-- **Editor:** a 5-band parametric EQ (peaking, low and high shelf, and low-pass on band 5). Drag a dot on the graph to change frequency and gain, and scroll on it to change Q.
-- **What you hear:** like the TANCHJIM app, the graph shows your IEM's measured response with the EQ on top, over a dashed line of the stock IEM. A dotted line shows what is saved on the dongle, so you can compare before you apply. Pick your IEM in the AutoEQ tab.
-- **Mic gain:** −15 to +15 dB.
-- **★ Favorites and your own presets:** kept offline, on your PC.
-- **Share codes:** the same format as the official app. You can also import and export Equalizer APO / AutoEQ `ParametricEQ.txt` files.
-- **Translation:** Chinese preset names are translated to English (optional).
+- Native Qt6 desktop UI that adapts to your system/KDE theme palette with smooth, display-synced animations and low memory usage
+- Full-width interactive frequency response graph with 5-band parametric EQ fader cards (peaking, low/high shelf, low-pass on band 5), Shift-drag fine control, scroll-for-Q, and Undo/Redo
+- PipeWire Live Preview for TANCHJIM BUNNY DSP (`31b2:1112`) with A/B stock toggle, clickless crossfades, and stereo peak limiter
+- Measured IEM response overlay (stock curve, applied EQ curve, and current dongle EQ), plus a smooth **EQ only** view toggle
+- Multi-column preset browser with EQ sparklines, instant hybrid local + server search (`Ctrl+K`) across Official, Community, Games, Favorites, and Mine, plus automatic infinite scroll
+- Server-side AutoEQ with quick target chips (`TANCHJIM`, `HARMAN2019`, `HARMAN2024-BETA`, `5128 DF`, `JM1 5128`, `ISO11904-1 DF`)
+- Auto-preamp slider & clipping indicator, Flat reset, and mic gain control (-15 to +15 dB)
+- TANCHJIM share codes and Equalizer APO / AutoEQ `ParametricEQ.txt` copy/paste and file import/export
+- Optional Chinese-to-English preset name and description translation
 
-| AutoEQ | Game presets |
+| AutoEQ | Presets & instant search |
 |---|---|
-| ![AutoEQ](docs/autoeq.png) | ![Game presets](docs/games.png) |
+| ![AutoEQ](docs/autoeq.png) | ![Presets](docs/presets.png) |
 
 ## Supported devices
 
 | Device | Status |
 |---|---|
-| TANCHJIM BUNNY DSP | ✅ Tested: EQ, low-pass, mic gain |
-| TANCHJIM ONE DSP, FISSION DSP | Should work (same chip and register layout per [devicePEQ](https://github.com/jeromeof/devicePEQ)), untested |
-| Other TANCHJIM dongles on the KT Micro chip (USB `31b2`) | Read-only: presets and AutoEQ only, no writing |
-| Space Pro, OLA II DSP, Stargate II, Bluetooth models | Not supported: they use a different chip and protocol |
+| TANCHJIM BUNNY DSP | Tested (EQ, low-pass, mic gain) |
+| TANCHJIM ONE DSP, FISSION DSP | Same KT Micro register layout ([devicePEQ](https://github.com/jeromeof/devicePEQ)), untested |
+| Other KT Micro USB `31b2` dongles | Read-only (browsing and AutoEQ only) |
+| Space Pro, OLA II DSP, Stargate II, Bluetooth | Unsupported (different chip/protocol) |
 
-Got another model? Run `./halo_eq.py --probe` (it only reads) and open an issue with the output.
+Have another KT Micro dongle? Run `halo-eq --probe` (read-only, no PySide6 needed) and open an issue with the output.
 
 ## Install
 
-Commands are for bash or zsh.
-
-**1. Get PySide6**, then set `PY` to the Python that has it:
-
 ```sh
-# Fedora
-sudo dnf install python3-pyside6 && PY=$(command -v python3)
-# Arch
-sudo pacman -S pyside6 && PY=$(command -v python3)
-# Debian, Ubuntu and anything else: a private venv (distros block plain `pip install`)
-python3 -m venv ~/.local/share/halo-eq/venv && ~/.local/share/halo-eq/venv/bin/pip install PySide6 \
-  && PY=~/.local/share/halo-eq/venv/bin/python
+curl -fsSL https://raw.githubusercontent.com/lanenur/halo-eq/master/install.sh | sh
 ```
 
-**2. Get Halo EQ and let your user talk to the dongle** (once):
+Installs to `~/.local/share/halo-eq`, adds `~/.local/bin/halo-eq` and a desktop entry, sets up PySide6 (uses system PySide6 if present, otherwise creates a private venv), builds the PipeWire Live Preview LADSPA filter if `cc`/`gcc` is installed, and installs `/etc/udev/rules.d/70-ktmicro-dsp.rules`.
+
+If you prefer your distro's Qt/PySide6 package over a venv, install it first:
+- Fedora: `sudo dnf install python3-pyside6`
+- Arch: `sudo pacman -S pyside6`
+- openSUSE: `sudo zypper install python3-pyside6`
+- Debian 13+ / Ubuntu 24.04+: `sudo apt install python3-pyside6.qtwidgets python3-pyside6.qtnetwork python3-pyside6.qtsvg`
+
+If you skip udev setup (`--no-udev`), the app shows a **Grant USB access…** button that installs the rule via `pkexec`.
+
+- **Update:** re-run the install command above.
+- **Uninstall:** `~/.local/share/halo-eq/uninstall.sh` (or `curl -fsSL https://raw.githubusercontent.com/lanenur/halo-eq/master/install.sh | sh -s -- --uninstall`). Keeps `~/.config/halo-eq/`.
+
+<details>
+<summary>Install from a local clone or run directly</summary>
 
 ```sh
 git clone https://github.com/lanenur/halo-eq.git && cd halo-eq
-sudo cp 70-ktmicro-dsp.rules /etc/udev/rules.d/
-sudo udevadm control --reload && sudo udevadm trigger
+./install.sh
 ```
 
-**3. Run it:**
+Flags: `--no-udev`, `--venv`, `--system`, `--uninstall`, `-y`.
 
-```sh
-"$PY" halo_eq.py
-```
+Or run directly without installing: install `PySide6`, optionally build the Live Preview filter with `make preview` (needs `cc`/`gcc` and `make`), copy `70-ktmicro-dsp.rules` to `/etc/udev/rules.d/` (or click **Grant USB access…** in-app), and run `python3 halo_eq.py`.
 
-Optional: add it to your app menu (run from the `halo-eq` folder, with `PY` still set).
+</details>
 
-```sh
-mkdir -p ~/.local/bin ~/.local/share/applications
-printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$PY" "$PWD/halo_eq.py" > ~/.local/bin/halo-eq && chmod +x ~/.local/bin/halo-eq
-printf '[Desktop Entry]\nType=Application\nName=Halo EQ\nExec=%s\nIcon=%s\nCategories=AudioVideo;Audio;\n' \
-  "$HOME/.local/bin/halo-eq" "$PWD/icon.svg" > ~/.local/share/applications/halo-eq.desktop
-```
+## Usage
 
-## Using it
+- Single-click loads a preset into the editor; double-click or **Apply to dongle** writes it to the dongle.
+- Saved EQ lives on the dongle's flash, so it persists across PC, phone, and consoles.
+- The dongle beeps and briefly reconnects after every hardware save.
+- **Live Preview (PipeWire):** Toggle **Live Preview** to audition presets and graph edits in real time on the original BUNNY DSP (`31b2:1112`, Analog Stereo profile) via a temporary PipeWire filter-chain LADSPA plugin, with an **A/B: Stock** toggle. If the dongle currently holds a non-flat EQ, Halo EQ backs it up to `~/.config/halo-eq/preview-restore.json`, sets a flat baseline while previewing, and restores your backup when preview ends. Requires stock PipeWire filter-chain support and WirePlumber 0.5 smart filter routing.
+- **Apply to dongle ●** indicates the editor differs from what is currently saved on the dongle.
 
-- **Click** a preset to load it into the editor. **Double-click** to put it on the dongle.
-- **Apply to dongle** saves the EQ on the dongle itself, so it works on any device you plug it into: phone, PC, console.
-- The dongle **beeps and reconnects** for a second after every save. That is normal.
-- **Apply to dongle ●** means the editor differs from what is on the dongle.
+## Safety & protocol notes
 
-## Safety
+- Only EQ and mic gain registers are written (never firmware).
+- Values are validated on connect and clamped before writing (freq 20-20000 Hz, gain ±12 dB, Q 0.1-10, preamp -12-0 dB).
+- Writes are verified by read-back before sending commit (`0x53`); on mismatch, nothing is committed (replug to recover).
+- First connect backs up the dongle's existing EQ into *Mine*. No-op writes are skipped.
+- Talks directly to `/dev/hidraw*` (report `0x4B`, payload `reg 0 0 0 cmd 0 d0 d1 d2 d3`; `0x52` read, `0x57` write, `0x53` commit; bands at `0x26+2i`/`0x27+2i`, preamp `0x66`, mic `0x65`).
+- Preset/AutoEQ API: `angelapi.tanchjim.com/api/v1/eqManage/`. No account login, no telemetry; network is only used for presets, AutoEQ curves, and optional Google Translate.
+- Self-test: `halo-eq --selftest` (no PySide6 required).
 
-Writing to a device is the only risky thing an EQ app does, so Halo EQ is careful:
+## Files
 
-- It never touches firmware. It only writes the EQ and mic gain registers, exactly like the official app.
-- On connect it reads the EQ and checks the values make sense. If they don't, writing is blocked.
-- It writes only to models confirmed to use this layout. Others are read-only.
-- Every value is clamped to a safe range: freq 20–20000 Hz, gain ±12 dB, Q 0.1–10, preamp −12–0 dB.
-- Apply writes, **reads back and compares**, and only then saves. If anything differs, nothing is saved: replug the dongle to restore the old EQ.
-- It skips writing when nothing changed, and it backs up the dongle's EQ to *Mine* the first time it sees it.
-
-## FAQ
-
-**Do I need a TANCHJIM account?**
-No. Browsing presets, games and AutoEQ works without logging in. Uploading and liking presets needs an account, and Halo EQ leaves those out on purpose. Your favorites and presets stay on your PC.
-
-**What goes over the network?**
-Only requests to TANCHJIM's preset server, the AutoEQ curve files, and, if translation is on, preset names sent to Google Translate. Nothing about you or your device is sent. The dongle features work offline.
-
-**Is there live preview while I drag?**
-No. These dongles go silent if EQ values change without being saved, so Halo EQ saves once, when you press Apply.
-
-**Why does AutoEQ not boost the treble much?**
-Measurements above about 10 kHz depend on the measuring rig and fit, not on your ear. Correcting them sounds harsh, so Halo EQ only lets AutoEQ correct 20 Hz – 10 kHz, gently.
-
-## Where things are stored
-
-| What | Where |
+| Data | Path |
 |---|---|
-| Your presets | `~/.config/halo-eq/presets.json` |
+| Custom presets | `~/.config/halo-eq/presets.json` |
 | Favorites | `~/.config/halo-eq/favorites.json` |
 | Settings | `~/.config/halo-eq/settings.json` |
-| AutoEQ curves, translations | `~/.cache/halo-eq/` |
+| Live Preview backup | `~/.config/halo-eq/preview-restore.json` |
+| AutoEQ curves / translation cache | `~/.cache/halo-eq/` |
 
-## How it works
+## Credits & License
 
-- **Device:** USB HID, report `0x4B`, payload `reg 0 0 0 cmd 0 d0 d1 d2 d3`. Commands: `0x52` read, `0x57` write, `0x53` save.
-  - Band *i* uses register `0x26+2i` for gain ×10 (int16 LE) and freq in Hz (uint16 LE), and register `0x27+2i` for Q ×1000 (uint16 LE) and type (0 PK, 1 LP on band 5 only, 3 LS, 4 HS).
-  - Register `0x66` is preamp (int8 dB) and `0x65` is mic gain (int8, dB ×2).
-  - Halo EQ talks to `/dev/hidraw*` directly, with no extra libraries.
-- **Presets and AutoEQ:** TANCHJIM's public app API at `angelapi.tanchjim.com/api/v1/eqManage/`.
-- `./halo_eq.py --selftest` runs the built-in checks.
-
-## Credits
-
-- [jeromeof/devicePEQ](https://github.com/jeromeof/devicePEQ) for documenting the KT Micro protocol.
-- TANCHJIM and the community tuners whose presets this app browses.
-
-## Disclaimer
-
-Halo EQ is an unofficial, community-made app. It is not affiliated with or endorsed by TANCHJIM. "TANCHJIM" and product names belong to their owners. Use at your own risk.
-
-## License
-
-[MIT](LICENSE)
+- [jeromeof/devicePEQ](https://github.com/jeromeof/devicePEQ) for KT Micro protocol documentation.
+- Unofficial project, not affiliated with TANCHJIM. Use at your own risk.
+- [MIT License](LICENSE)
